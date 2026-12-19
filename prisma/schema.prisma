@@ -1,0 +1,571 @@
+// Modèle de données — cahier des charges §6.
+// SQLite en développement. Pour PostgreSQL : provider = "postgresql" + DATABASE_URL (voir README).
+// Les « énumérations » sont des chaînes validées côté application (src/lib/catalog.ts) afin que
+// le même schéma fonctionne sur SQLite et PostgreSQL.
+//
+// Cloisonnement : toute donnée métier porte un `ensembleId` et toute requête est filtrée par ensemble
+// (voir src/lib/scope.ts). Sur PostgreSQL on ajoutera en plus une politique row-level security.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Ensemble {
+  id                    String   @id @default(cuid())
+  name                  String
+  linkValidityDays      Int      @default(0) // 0 = lien sans expiration (à arbitrer, §12 point 9)
+  expenseRetentionYears Int      @default(10) // durée de conservation des notes de frais (à valider par un juriste)
+  archiveDelayDays      Int      @default(30) // délai maximal d'archivage d'un profil (F-MEM-08)
+  defaultInviteQuota    Int      @default(2)
+  createdAt             DateTime @default(now())
+}
+
+// Utilisateur / profil. Une seule identité par personne (F-MEM-04) :
+//  - comptes (loginEmail + passwordHash) uniquement pour l'administrateur et le staff ;
+//  - les musicien·ne·s accèdent par un lien personnel (jeton aléatoire, stocké haché + chiffré).
+model Person {
+  id         String @id @default(cuid())
+  ensembleId String
+
+  firstName      String
+  lastName       String
+  usualName      String? // prénom d'usage
+  email          String?
+  phone          String?
+  address        String?
+  instruments    String  @default("") // clés d'instruments séparées par des virgules
+  mainInstrument String?
+  isMusician     Boolean @default(true)
+  musicianRole   String  @default("TUTTISTE") // TUTTISTE | CHEF_PUPITRE
+
+  // Compte (admin / staff)
+  loginEmail   String?  @unique
+  passwordHash String?
+  isAdmin      Boolean  @default(false)
+  isStaff      Boolean  @default(false)
+  staffRoles   String   @default("") // PRODUCTION,RECRUTEMENT,ADMINISTRATIF,ARTISTIQUE
+
+  // Lien personnel (F-MEM-02, F-MEM-10)
+  linkTokenHash  String?   @unique
+  linkTokenEnc   String?
+  linkEnabled    Boolean   @default(true)
+  linkExpiresAt  DateTime?
+  linkLastSentAt DateTime?
+
+  // Profil (F-MEM-03)
+  imageRightsAt     DateTime?
+  gdprConsentAt     DateTime?
+  dietary           String?
+  practicalInfo     String?
+  background        String? // parcours musical
+  adultVerifiedAt   DateTime? // majorité vérifiée par le staff recrutement (F-MEM-01)
+  adultVerifiedById String?
+
+  // RIB : fichier chiffré, jamais l'IBAN en champ (F-FRA-02)
+  ribKey        String?
+  ribName       String?
+  ribUploadedAt DateTime?
+
+  // Archivage / anonymisation (F-MEM-08, F-MEM-09)
+  archivedAt DateTime?
+  anonLabel  String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  sessions          Session[]
+  memberships       Membership[]
+  availabilities    Availability[]
+  assignments       Assignment[]
+  invitations       Invitation[]
+  expenses          Expense[]
+  partAssignments   PartAssignment[]
+  archiveRequests   ArchiveRequest[]
+  notifications     Notification[]
+  messages          Message[]
+  announcementReads AnnouncementRead[]
+
+  @@index([ensembleId])
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  personId  String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  person    Person   @relation(fields: [personId], references: [id], onDelete: Cascade)
+}
+
+// Statut d'adhésion daté, avec historique (F-MEM-07)
+model Membership {
+  id            String   @id @default(cuid())
+  personId      String
+  status        String // ADHERENT | NON_ADHERENT
+  effectiveFrom DateTime
+  setById       String?
+  createdAt     DateTime @default(now())
+  person        Person   @relation(fields: [personId], references: [id], onDelete: Cascade)
+
+  @@index([personId])
+}
+
+model Project {
+  id                String    @id @default(cuid())
+  ensembleId        String
+  name              String
+  description       String?
+  brief             String?
+  defaultLayout     String    @default("SYMPHONIQUE")
+  targetsJson       String? // effectifs cibles pour la disposition « ensemble variable »
+  inviteQuota       Int       @default(2)
+  expectedHeadcount Int?
+  accessCode        String? // F-PAR-09 : code d'accès au matériel (optionnel)
+  materialOpensAt   DateTime? // F-PAR-05 : ouverture du matériel à une date donnée
+  archivedAt        DateTime?
+  createdAt         DateTime  @default(now())
+
+  dates    ProjectDate[]
+  blocks   DateBlock[]
+  programs Program[]
+
+  @@index([ensembleId])
+}
+
+model DateBlock {
+  id        String        @id @default(cuid())
+  projectId String
+  name      String
+  project   Project       @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  dates     ProjectDate[]
+}
+
+model ProjectDate {
+  id           String    @id @default(cuid())
+  ensembleId   String
+  projectId    String
+  blockId      String?
+  date         DateTime // jour de l'événement, stocké à 12:00 UTC
+  startTime    String? // "HH:MM"
+  type         String    @default("R") // R | RP | EAC | M | T | C
+  status       String    @default("ETUDE") // ETUDE | OPTION | VALIDEE | ANNULEE
+  city         String?
+  venue        String?
+  layout       String? // remplace la disposition du projet
+  targetsJson  String?
+  comment      String?
+  openToPublic Boolean   @default(false)
+  publicUrl    String?
+  fieldsJson   String? // champs propres au type (F-PRJ-10)
+  inviteQuota  Int? // remplace le quota du projet
+  createdAt    DateTime  @default(now())
+
+  project        Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  block          DateBlock?     @relation(fields: [blockId], references: [id], onDelete: SetNull)
+  availabilities Availability[]
+  assignments    Assignment[]
+  invitations    Invitation[]
+  roadmap        Roadmap?
+
+  @@index([ensembleId, date])
+  @@index([projectId])
+}
+
+// Demande de disponibilité + réponse (une ligne par date et par personne)
+model Availability {
+  id            String    @id @default(cuid())
+  ensembleId    String
+  dateId        String
+  personId      String
+  requestedAt   DateTime  @default(now())
+  requestedById String?
+  answer        String? // DISPONIBLE | INDISPONIBLE | A_CONFIRMER
+  note          String? // visible du staff seul
+  answeredAt    DateTime?
+  remindedAt    DateTime?
+  remindCount   Int       @default(0)
+  date          ProjectDate @relation(fields: [dateId], references: [id], onDelete: Cascade)
+  person        Person      @relation(fields: [personId], references: [id], onDelete: Cascade)
+
+  @@unique([dateId, personId])
+  @@index([ensembleId])
+}
+
+model Assignment {
+  id           String    @id @default(cuid())
+  ensembleId   String
+  dateId       String
+  personId     String
+  sectionKey   String // clé de section (violon1, flute, …)
+  seat         String? // solo, 1, 2, …
+  absence      String? // ABSENT | RETARD (F-DIS-09)
+  absenceNote  String?
+  absenceAt    DateTime?
+  assignedById String?
+  createdAt    DateTime  @default(now())
+  date         ProjectDate @relation(fields: [dateId], references: [id], onDelete: Cascade)
+  person       Person      @relation(fields: [personId], references: [id], onDelete: Cascade)
+
+  @@unique([dateId, personId])
+  @@index([ensembleId])
+}
+
+model Invitation {
+  id         String   @id @default(cuid())
+  ensembleId String
+  dateId     String
+  inviterId  String
+  guestName  String
+  createdAt  DateTime @default(now())
+  date       ProjectDate @relation(fields: [dateId], references: [id], onDelete: Cascade)
+  inviter    Person      @relation(fields: [inviterId], references: [id], onDelete: Cascade)
+
+  @@index([dateId])
+}
+
+model InviteQuotaOverride {
+  id       String @id @default(cuid())
+  dateId   String
+  personId String
+  quota    Int
+
+  @@unique([dateId, personId])
+}
+
+model ReminderLog {
+  id       String   @id @default(cuid())
+  dateId   String
+  personId String
+  kind     String // J7 | J1
+  sentAt   DateTime @default(now())
+
+  @@unique([dateId, personId, kind])
+}
+
+model Roadmap {
+  id          String    @id @default(cuid())
+  ensembleId  String
+  dateId      String    @unique
+  sections    String    @default("general,planning,venue") // rubriques activées
+  contentJson String    @default("{}")
+  publishedAt DateTime?
+  version     Int       @default(1)
+  updatedAt   DateTime  @updatedAt
+  date        ProjectDate @relation(fields: [dateId], references: [id], onDelete: Cascade)
+}
+
+// Carnet de contacts réutilisable (F-FDR-03)
+model Contact {
+  id         String @id @default(cuid())
+  ensembleId String
+  role       String
+  name       String
+  phone      String?
+  email      String?
+
+  @@index([ensembleId])
+}
+
+model Piece {
+  id             String   @id @default(cuid())
+  ensembleId     String
+  title          String
+  composer       String?
+  arrangers      String?
+  durationSec    Int?
+  genre          String?
+  description    String?
+  conductorNotes String?
+  listenLinks    String? // un lien par ligne
+  lastPlayedAt   DateTime?
+  createdAt      DateTime @default(now())
+
+  items  ProgramItem[]
+  scores ScoreFile[]
+  audios PieceAudio[]
+
+  @@index([ensembleId])
+}
+
+model PieceAudio {
+  id         String   @id @default(cuid())
+  pieceId    String
+  storageKey String
+  name       String
+  size       Int
+  createdAt  DateTime @default(now())
+  piece      Piece    @relation(fields: [pieceId], references: [id], onDelete: Cascade)
+}
+
+model Program {
+  id         String    @id @default(cuid())
+  ensembleId String
+  name       String
+  projectId  String?
+  dateId     String?
+  hidden     Boolean   @default(true) // masqué tant qu'il est en préparation (F-PRO-08)
+  archivedAt DateTime?
+  createdAt  DateTime  @default(now())
+  project    Project?  @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  items      ProgramItem[]
+
+  @@index([ensembleId])
+}
+
+model ProgramItem {
+  id        String  @id @default(cuid())
+  programId String
+  pieceId   String
+  position  Int
+  program   Program @relation(fields: [programId], references: [id], onDelete: Cascade)
+  piece     Piece   @relation(fields: [pieceId], references: [id], onDelete: Cascade)
+
+  @@unique([programId, pieceId])
+}
+
+// Fichier de partition. Une partie, un conducteur, ou un PDF complet à découper.
+model ScoreFile {
+  id           String    @id @default(cuid())
+  ensembleId   String
+  pieceId      String? // null = déposé en vrac, pas encore rattaché
+  originalName String
+  storageKey   String
+  size         Int
+  pages        Int?
+  kind         String    @default("PART") // PART | CONDUCTOR | FULL
+  pieceNumber  Int?
+  titleHint    String?
+  instrumentKey String?
+  partNumber   Int?
+  personHint   String? // prénom ou rôle quand la partie porte un nom
+  partLabel    String    @default("")
+  pupitre      String    @default("AUTRES")
+  sectionKey   String?
+  parentId     String? // fichier source quand la partie vient d'un découpage
+  planJson     String? // plan de découpage proposé
+  splitState   String    @default("NONE") // NONE | ANALYZING | PLAN_READY | SPLIT
+  validatedAt  DateTime? // vérification manuelle obligatoire (F-PAR-03)
+  validatedById String?
+  uploadedById String?
+  createdAt    DateTime  @default(now())
+
+  piece       Piece?           @relation(fields: [pieceId], references: [id], onDelete: SetNull)
+  assignments PartAssignment[]
+
+  @@index([ensembleId, pieceId])
+}
+
+// « Qui lit quoi » (F-PAR-04). PROPOSED tant que le staff n'a pas validé.
+model PartAssignment {
+  id          String   @id @default(cuid())
+  scoreFileId String
+  personId    String
+  status      String   @default("PROPOSED") // PROPOSED | VALIDATED
+  createdById String?
+  createdAt   DateTime @default(now())
+  scoreFile   ScoreFile @relation(fields: [scoreFileId], references: [id], onDelete: Cascade)
+  person      Person    @relation(fields: [personId], references: [id], onDelete: Cascade)
+
+  @@unique([scoreFileId, personId])
+}
+
+model ProjectAccess {
+  id        String   @id @default(cuid())
+  projectId String
+  personId  String
+  createdAt DateTime @default(now())
+
+  @@unique([projectId, personId])
+}
+
+// Tâches de fond (découpage de PDF…) — voir src/lib/jobs.ts
+model Job {
+  id         String   @id @default(cuid())
+  ensembleId String
+  kind       String
+  status     String   @default("QUEUED") // QUEUED | RUNNING | DONE | FAILED
+  progress   Int      @default(0)
+  message    String?
+  payload    String?
+  result     String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+}
+
+model Announcement {
+  id         String    @id @default(cuid())
+  ensembleId String
+  authorId   String
+  title      String
+  body       String
+  targetKind String    @default("ALL") // ALL | PROJECT | DATE | PUPITRE
+  targetId   String?
+  publishAt  DateTime? // annonce programmée (F-COM-04)
+  sentAt     DateTime?
+  createdAt  DateTime  @default(now())
+  reads      AnnouncementRead[]
+
+  @@index([ensembleId])
+}
+
+model AnnouncementRead {
+  id             String       @id @default(cuid())
+  announcementId String
+  personId       String
+  readAt         DateTime     @default(now())
+  announcement   Announcement @relation(fields: [announcementId], references: [id], onDelete: Cascade)
+  person         Person       @relation(fields: [personId], references: [id], onDelete: Cascade)
+
+  @@unique([announcementId, personId])
+}
+
+model Channel {
+  id         String    @id @default(cuid())
+  ensembleId String
+  kind       String // GENERAL | PROJECT | GROUP
+  refId      String // "general", id du projet, ou clé du groupe
+  name       String
+  messages   Message[]
+
+  @@unique([ensembleId, kind, refId])
+}
+
+model Message {
+  id        String   @id @default(cuid())
+  channelId String
+  authorId  String
+  body      String
+  imageKey  String?
+  createdAt DateTime @default(now())
+  channel   Channel    @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  author    Person     @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  reactions Reaction[]
+
+  @@index([channelId, createdAt])
+}
+
+model Reaction {
+  id        String  @id @default(cuid())
+  messageId String
+  personId  String
+  emoji     String
+  message   Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@unique([messageId, personId, emoji])
+}
+
+model Notification {
+  id         String    @id @default(cuid())
+  ensembleId String
+  personId   String
+  kind       String
+  title      String
+  body       String?
+  href       String? // chemin relatif à l'espace musicien·ne, ou absolu s'il commence par /staff
+  readAt     DateTime?
+  createdAt  DateTime  @default(now())
+  person     Person    @relation(fields: [personId], references: [id], onDelete: Cascade)
+
+  @@index([personId, createdAt])
+}
+
+model Expense {
+  id            String    @id @default(cuid())
+  ensembleId    String
+  personId      String
+  expenseDate   DateTime
+  projectId     String?
+  dateId        String?
+  category      String // TRANSPORT | REPAS | HEBERGEMENT | MATERIEL | AUTRE
+  amountCents   Int
+  description   String
+  receiptKey    String?
+  receiptName   String?
+  status        String    @default("BROUILLON") // BROUILLON | SOUMISE | VALIDEE | REFUSEE | REMBOURSEE
+  refusalReason String?
+  submittedAt   DateTime?
+  decidedById   String?
+  decidedAt     DateTime?
+  reimbursedAt  DateTime?
+  createdAt     DateTime  @default(now())
+  person        Person    @relation(fields: [personId], references: [id], onDelete: Cascade)
+
+  @@index([ensembleId, status])
+}
+
+model ArchiveRequest {
+  id            String    @id @default(cuid())
+  ensembleId    String
+  personId      String
+  requestedById String?
+  requestedAt   DateTime  @default(now())
+  dueAt         DateTime
+  status        String    @default("PENDING") // PENDING | DONE
+  processedAt   DateTime?
+  person        Person    @relation(fields: [personId], references: [id], onDelete: Cascade)
+
+  @@index([ensembleId, status])
+}
+
+// Identité minimale conservée uniquement quand des données à obligation légale subsistent
+// (notes de frais, justificatifs, RIB). Visible de l'administrateur et du staff administratif seuls.
+model ArchivedProfile {
+  id          String    @id @default(cuid())
+  ensembleId  String
+  personId    String    @unique
+  displayName String
+  retainUntil DateTime?
+  archivedAt  DateTime  @default(now())
+  purgedAt    DateTime?
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  ensembleId String?
+  actorId    String?
+  actorLabel String?
+  action     String
+  entity     String?
+  entityId   String?
+  meta       String?
+  ip         String?
+  createdAt  DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([action])
+}
+
+model OutboxMail {
+  id         String   @id @default(cuid())
+  ensembleId String?
+  toEmail    String
+  subject    String
+  body       String
+  status     String // SENT | LOGGED | FAILED
+  error      String?
+  createdAt  DateTime @default(now())
+}
+
+model Feedback {
+  id         String   @id @default(cuid())
+  ensembleId String
+  personId   String?
+  message    String
+  page       String?
+  createdAt  DateTime @default(now())
+}
+
+// Import en deux temps : analyse → écran de vérification → création (F-IMP-01)
+model ImportDraft {
+  id          String   @id @default(cuid())
+  ensembleId  String
+  createdById String
+  kind        String // MEMBERS | DATES | WORKS
+  payload     String
+  createdAt   DateTime @default(now())
+}
